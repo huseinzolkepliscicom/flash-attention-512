@@ -95,14 +95,22 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
     def _get_tiled_mma(self):
         # Split head_dim_v across 2 warpgroups when it exceeds the WGMMA N-mode cap (256).
         self.pv_n_split = 2 if self.tile_hdimv > 256 else 1
+        # Cooperative QK N-split: when P is staged through smem (noRS), the S columns
+        # can also be split across the 2 PV warpgroups instead of redundantly
+        # recomputing the full QK^T in each. Row max/sum are then combined across
+        # warpgroups via smem (sStats) and each warpgroup reads the full P tile from
+        # sP for its PV half. Saves 1/3 of the issued matmul flops vs replication.
+        self.qk_coop = self.pv_n_split == 2 and not self.mma_pv_is_rs
+        qk_n_split = 2 if self.qk_coop else 1
+        assert self.tile_n % (8 * qk_n_split) == 0
         tiled_mma_qk = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
             self.dtype,
             warpgroup.OperandMajorMode.K,
             warpgroup.OperandMajorMode.K,
             Float32,
-            atom_layout_mnk=(self.tile_m // 64, 1, 1),
-            tiler_mn=(64, self.tile_n),
+            atom_layout_mnk=(self.tile_m // 64, qk_n_split, 1),
+            tiler_mn=(64, self.tile_n // qk_n_split),
         )
         tiled_mma_pv = sm90_utils_basic.make_trivial_tiled_mma(
             self.dtype,
@@ -134,6 +142,10 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         sQV_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sQV], 1024]
         cosize_sP = cute.cosize(self.sP_layout) if const_expr(self.sP_layout is not None) else 0
         sP_struct = cute.struct.Align[cute.struct.MemRange[self.dtype, cosize_sP], 1024]
+        # Cross-warpgroup softmax stats exchange (cooperative QK N-split): one
+        # fp32 row max/sum per (warpgroup, tile row).
+        cosize_sStats = 2 * self.tile_m if self.qk_coop else 0
+        sStats_struct = cute.struct.Align[cute.struct.MemRange[Float32, cosize_sStats], 16]
         # 1 stage * 2 for Q pipeline (full + empty), self.num_stages*2 for K, self.num_stages*2 for V,
         mbar_ptr_Q_struct = cute.struct.MemRange[cutlass.Int64, 1 * 2]
         mbar_ptr_K_struct = cute.struct.MemRange[cutlass.Int64, self.num_stages * 2]
@@ -144,6 +156,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mbar_ptr_Q: mbar_ptr_Q_struct
             mbar_ptr_K: mbar_ptr_K_struct
             mbar_ptr_V: mbar_ptr_V_struct
+            sStats: sStats_struct
             sV: sV_struct
             sQ: sQ_struct
             sK: sK_struct
@@ -154,6 +167,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mbar_ptr_Q: mbar_ptr_Q_struct
             mbar_ptr_K: mbar_ptr_K_struct
             mbar_ptr_V: mbar_ptr_V_struct
+            sStats: sStats_struct
             sQ: sQV_struct
             sK: sK_struct
             sP: sP_struct
@@ -250,10 +264,17 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 (mO, (self.tile_m, self.tile_hdimv), None),
             ]
         ]
+        # With the cooperative QK N-split + intra-wg overlap, double-buffer sP so a
+        # warpgroup never overwrites the P tile the other warpgroup's in-flight PV
+        # of the previous block is still reading (stage = pipeline count % 2).
+        self.num_P_stages = 2 if (self.qk_coop and self.intra_wg_overlap) else 1
         self.sP_layout = None
         if const_expr(not self.mma_pv_is_rs):
             self.sP_layout = sm90_utils.make_smem_layout(
-                mV.element_type, LayoutEnum.ROW_MAJOR, (self.tile_m, self.tile_n)
+                mV.element_type,
+                LayoutEnum.ROW_MAJOR,
+                (self.tile_m, self.tile_n),
+                self.num_P_stages if self.num_P_stages > 1 else None,
             )
 
         SharedStorage = self._get_shared_storage_cls()
@@ -540,6 +561,9 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         sP = None
         if const_expr(sP_layout is not None):
             sP = storage.sP.get_tensor(sP_layout.outer, swizzle=sP_layout.inner)
+        sStats = None
+        if const_expr(self.qk_coop):
+            sStats = storage.sStats.get_tensor(cute.make_layout((2, self.tile_m)))
         # reuse sQ's data iterator
         sO = storage.sQ.get_tensor(sO_layout.outer, swizzle=sO_layout.inner, dtype=self.dtype)
 
@@ -617,6 +641,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 sK,
                 sVt,
                 sP,
+                sStats,
                 sO,
                 learnable_sink,
                 pipeline_k,
@@ -944,6 +969,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         sK: cute.Tensor,
         sVt: cute.Tensor,
         sP: Optional[cute.Tensor],
+        sStats: Optional[cute.Tensor],
         sO: cute.Tensor,
         learnable_sink: Optional[cute.Tensor],
         pipeline_k: pipeline.PipelineAsync,
@@ -996,6 +1022,25 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         tPsP = smem_thr_copy_P.partition_D(sP) if const_expr(sP is not None) else None
         smem_copy_params = SimpleNamespace(smem_thr_copy_P=smem_thr_copy_P, tPsP=tPsP)
 
+        # Cooperative QK N-split: combine softmax row stats across the 2 warpgroups
+        # through sStats. Fragment row r of this thread lives at global tile row
+        # tScS_stats[r, 0][0]; one lane per quad publishes (all 4 hold the same
+        # value after the quad reduction). Bound via partial (not closures: the DSL
+        # does not carry closure-captured tensors into nested jit functions).
+        stats_combine_fn = None
+        row_sum_combine_fn = None
+        if const_expr(self.qk_coop):
+            cS_stats = cute.make_identity_tensor((self.tile_m, self.tile_n))
+            tScS_stats = layout_utils.reshape_acc_to_mn(thr_mma_qk.partition_C(cS_stats))
+            stats_wg = tidx // self.num_threads_per_warp_group
+            is_stats_writer = tidx % 4 == 0
+            stats_combine_fn = partial(
+                self.combine_row_stats_max, sStats, tScS_stats, stats_wg, is_stats_writer
+            )
+            row_sum_combine_fn = partial(
+                self.combine_row_stats_sum, sStats, tScS_stats, stats_wg, is_stats_writer
+            )
+
         self.mma_init()
 
         q_consumer_phase = Int32(0)
@@ -1028,6 +1073,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             smem_copy_params=smem_copy_params,
             check_inf=True,
             scores_scale=scores_scale,
+            stats_combine_fn=stats_combine_fn,
         )
 
         process_first_half_block = partial(
@@ -1039,6 +1085,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             scores_scale=scores_scale,
             softmax=softmax,
             acc_O=acc_O,
+            stats_combine_fn=stats_combine_fn,
         )
         process_last_half_block = partial(
             self.last_half_block_overlap,
@@ -1246,7 +1293,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                         sink_val[r] = Float32(learnable_sink[q_head_idx])
 
             # normalize acc_O by row_sum and calculate the lse
-            row_scale = softmax.finalize(sink_val=sink_val)
+            row_scale = softmax.finalize(sink_val=sink_val, row_sum_combine_fn=row_sum_combine_fn)
             softmax.rescale_O(acc_O, row_scale)
 
             # ///////////////////////////////////////////////////////////////////////////////
@@ -1287,6 +1334,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mask_fn: Callable = None,
         score_mod_fn: Optional[Callable] = None,
         is_first_block: bool = False,
+        stats_combine_fn: Optional[Callable] = None,
     ):
         """Processes the first half block when using intra-warpgroup-overlap"""
 
@@ -1303,7 +1351,14 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         # however, masking is being applied anyway, so essentially no perf hit
         mask_fn(acc_S, n_block=n_block, mask_seqlen=True)
 
-        row_scale = softmax.online_softmax(acc_S, is_first=is_first_block)
+        if const_expr(stats_combine_fn is not None):
+            row_max_local = softmax.compute_local_row_max(acc_S, is_first=is_first_block)
+            row_max_global = stats_combine_fn(row_max_local)
+            row_scale = softmax.online_softmax_given_max(
+                acc_S, row_max_global, is_first=is_first_block
+            )
+        else:
+            row_scale = softmax.online_softmax(acc_S, is_first=is_first_block)
 
         tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
         tOrP_cur = (
@@ -1315,10 +1370,26 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
 
         if const_expr(not self.mma_pv_is_rs):
             tPrP = smem_copy_params.smem_thr_copy_P.retile(tOrP_cur)
-            cute.copy(smem_copy_params.smem_thr_copy_P, tPrP, smem_copy_params.tPsP)
+            if const_expr(self.num_P_stages > 1):
+                w_stage = kv_consumer_state.count % self.num_P_stages
+                cute.copy(
+                    smem_copy_params.smem_thr_copy_P,
+                    tPrP,
+                    smem_copy_params.tPsP[None, None, None, w_stage],
+                )
+            else:
+                cute.copy(smem_copy_params.smem_thr_copy_P, tPrP, smem_copy_params.tPsP)
             # Fence and barrier to make smem store visible to WGMMA
             cute.arch.fence_view_async_shared()
-            cute.arch.sync_warp()
+            if const_expr(self.qk_coop):
+                # Each warpgroup's PV reads the full P tile, so wait for both
+                # warpgroups' halves of sP to be visible.
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierFwd.PFull),
+                    number_of_threads=self.num_mma_threads,
+                )
+            else:
+                cute.arch.sync_warp()
 
         # For RescaleOBeforeGemm: initialize acc_O
         if const_expr(self.rescale_O_before_gemm):
@@ -1345,7 +1416,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             softmax.rescale_O(acc_O, scores_scale)
 
         pipeline_v.consumer_wait(kv_consumer_state, pipeline_v.consumer_try_wait(kv_consumer_state))
-        mma_pv_fn(B_idx=kv_consumer_state.index, zero_init=zero_init, wg_wait=0)
+        pv_A_idx = (
+            kv_consumer_state.count % self.num_P_stages
+            if const_expr(self.num_P_stages > 1)
+            else None
+        )
+        mma_pv_fn(B_idx=kv_consumer_state.index, A_idx=pv_A_idx, zero_init=zero_init, wg_wait=0)
         pipeline_v.consumer_release(kv_consumer_state)
         kv_consumer_state.advance()
         return kv_consumer_state
@@ -1369,6 +1445,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         mask_fn: Optional[Callable] = None,
         is_first_n_block: cutlass.Constexpr = False,
         check_inf: cutlass.Constexpr = True,
+        stats_combine_fn: Optional[Callable] = None,
     ):
         pipeline_k.consumer_wait(smem_pipe_read, pipeline_k.consumer_try_wait(smem_pipe_read))
         # S = Q @ K.T
@@ -1383,7 +1460,19 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         if const_expr(mask_fn is not None):
             mask_fn(acc_S=acc_S, n_block=n_block)
 
-        row_scale = softmax.online_softmax(acc_S, is_first=is_first_n_block, check_inf=check_inf)
+        if const_expr(stats_combine_fn is not None):
+            # The SoftmaxStats barrier in stats_combine_fn also guarantees the other
+            # warpgroup's PV of the previous block has drained (it waits wg_wait=0
+            # below before arriving here), so sP can be overwritten afterwards.
+            row_max_local = softmax.compute_local_row_max(acc_S, is_first=is_first_n_block)
+            row_max_global = stats_combine_fn(row_max_local)
+            row_scale = softmax.online_softmax_given_max(
+                acc_S, row_max_global, is_first=is_first_n_block, check_inf=check_inf
+            )
+        else:
+            row_scale = softmax.online_softmax(
+                acc_S, is_first=is_first_n_block, check_inf=check_inf
+            )
         # if cute.arch.thread_idx()[0] == 0: cute.print_tensor(layout_utils.reshape_acc_to_mn(acc_S))
         tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
         tOrP_cur = (
@@ -1403,7 +1492,14 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         if const_expr(not self.mma_pv_is_rs):
             # Fence and barrier to make sure smem store is visible to WGMMA
             cute.arch.fence_view_async_shared()
-            cute.arch.sync_warp()  # Only need syncwarp since each warp is using its own P values for MmaPV
+            if const_expr(self.qk_coop):
+                # Each warpgroup's PV reads the full P tile: wait for both halves.
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierFwd.PFull),
+                    number_of_threads=self.num_mma_threads,
+                )
+            else:
+                cute.arch.sync_warp()  # Only need syncwarp since each warp is using its own P values for MmaPV
         pipeline_v.consumer_wait(smem_pipe_read, pipeline_v.consumer_try_wait(smem_pipe_read))
         self.warp_scheduler_barrier_sync()
         # O += P @ V
@@ -1430,6 +1526,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         score_mod_fn: Optional[Callable] = None,
         mask_fn: Optional[Callable] = None,
         check_inf: cutlass.Constexpr = True,
+        stats_combine_fn: Optional[Callable] = None,
     ):
         smem_pipe_read_v = smem_pipe_read.clone()
         smem_pipe_read.advance()
@@ -1442,7 +1539,12 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             softmax.rescale_O(acc_O, scores_scale)
         pipeline_v.consumer_wait(smem_pipe_read_v, pipeline_v.consumer_try_wait(smem_pipe_read_v))
         # O += P @ V
-        mma_pv_fn(B_idx=smem_pipe_read_v.index, wg_wait=-1)
+        pv_A_idx = (
+            smem_pipe_read_v.count % self.num_P_stages
+            if const_expr(self.num_P_stages > 1)
+            else None
+        )
+        mma_pv_fn(B_idx=smem_pipe_read_v.index, A_idx=pv_A_idx, wg_wait=-1)
         self.warp_scheduler_barrier_arrive()
         warpgroup.wait_group(1)
         pipeline_k.consumer_release(smem_pipe_read)
@@ -1454,9 +1556,21 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             mask_fn(acc_S=acc_S, n_block=n_block)
         # if cute.arch.thread_idx()[0] == 128: cute.print_tensor(layout_utils.reshape_acc_to_mn(acc_S))
 
-        row_scale = softmax.online_softmax(acc_S, check_inf=check_inf)
+        if const_expr(stats_combine_fn is not None):
+            row_max_local = softmax.compute_local_row_max(acc_S)
+            row_max_global = stats_combine_fn(row_max_local)
+            row_scale = softmax.online_softmax_given_max(
+                acc_S, row_max_global, check_inf=check_inf
+            )
+        else:
+            row_scale = softmax.online_softmax(acc_S, check_inf=check_inf)
         warpgroup.wait_group(0)
         pipeline_v.consumer_release(smem_pipe_read_v)
+        # No cross-warpgroup drain barrier is needed before the sP store below when
+        # sP is double-buffered (num_P_stages == 2): this iteration writes the other
+        # stage than the previous block's PV read, and the reuse of a stage two
+        # iterations later is ordered after the other warpgroup's PV by the
+        # intervening PFull barrier.
         tOrP_acc = layout_utils.reshape_acc_to_frgA(acc_S)
         tOrP_cur = (
             tOrP
@@ -1470,7 +1584,15 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         utils.cvt_f16(tOrP_acc, tOrP_cur)
         if const_expr(not self.mma_pv_is_rs):
             tPrP = smem_copy_params.smem_thr_copy_P.retile(tOrP_cur)
-            cute.copy(smem_copy_params.smem_thr_copy_P, tPrP, smem_copy_params.tPsP)
+            if const_expr(self.num_P_stages > 1):
+                w_stage = smem_pipe_read.count % self.num_P_stages
+                cute.copy(
+                    smem_copy_params.smem_thr_copy_P,
+                    tPrP,
+                    smem_copy_params.tPsP[None, None, None, w_stage],
+                )
+            else:
+                cute.copy(smem_copy_params.smem_thr_copy_P, tPrP, smem_copy_params.tPsP)
         if const_expr(not self.rescale_O_before_gemm):
             softmax.rescale_O(acc_O, row_scale)
         if const_expr(self.rescale_O_before_gemm):
@@ -1478,8 +1600,49 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
         if const_expr(not self.mma_pv_is_rs):
             # Fence and barrier to make sure smem store is visible to WGMMA
             cute.arch.fence_view_async_shared()
-            cute.arch.sync_warp()  # Only need syncwarp since each warp is using its own P values for MmaPV
+            if const_expr(self.qk_coop):
+                # Each warpgroup's PV reads the full P tile: wait for both halves.
+                cute.arch.barrier(
+                    barrier_id=int(NamedBarrierFwd.PFull),
+                    number_of_threads=self.num_mma_threads,
+                )
+            else:
+                cute.arch.sync_warp()  # Only need syncwarp since each warp is using its own P values for MmaPV
         return smem_pipe_read
+
+    @cute.jit
+    def combine_row_stats_max(self, sStats, tScS_stats, stats_wg, is_stats_writer, row_max_local):
+        """Combine per-warpgroup row maxes across the 2 warpgroups via sStats.
+
+        Used by the cooperative QK N-split: each warpgroup's row_max_local only
+        covers its half of the S columns. Returns the global per-row max.
+        """
+        if is_stats_writer:
+            for r in cutlass.range(cute.size(row_max_local), unroll_full=True):
+                sStats[stats_wg, tScS_stats[r, 0][0]] = row_max_local[r]
+        cute.arch.barrier(
+            barrier_id=int(NamedBarrierFwd.SoftmaxStats),
+            number_of_threads=self.num_mma_threads,
+        )
+        row_max_global = cute.make_fragment_like(row_max_local, Float32)
+        for r in cutlass.range(cute.size(row_max_local), unroll_full=True):
+            row_max_global[r] = utils.fmax(
+                row_max_local[r], sStats[1 - stats_wg, tScS_stats[r, 0][0]]
+            )
+        return row_max_global
+
+    @cute.jit
+    def combine_row_stats_sum(self, sStats, tScS_stats, stats_wg, is_stats_writer, row_sum):
+        """Sum the per-warpgroup partial row_sums across the 2 warpgroups (in place)."""
+        if is_stats_writer:
+            for r in cutlass.range(cute.size(row_sum), unroll_full=True):
+                sStats[stats_wg, tScS_stats[r, 0][0]] = row_sum[r]
+        cute.arch.barrier(
+            barrier_id=int(NamedBarrierFwd.SoftmaxStats),
+            number_of_threads=self.num_mma_threads,
+        )
+        for r in cutlass.range(cute.size(row_sum), unroll_full=True):
+            row_sum[r] = row_sum[r] + sStats[1 - stats_wg, tScS_stats[r, 0][0]]
 
     @cute.jit
     def mma_init(self):

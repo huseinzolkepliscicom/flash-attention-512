@@ -71,7 +71,7 @@ def main():
     f = 2 * 2 * b * hq * s * s * d * (0.5 if causal else 1.0)
     fb = f * 2.5
     def base():
-        return _flash_attn_bwd_large_headdim(q, k, v, out, dout, scale, causal=causal)
+        return _flash_attn_bwd_large_headdim(q, k, v, out, dout, lse, scale, causal=causal)
     tb = timed(base)
     print(f"baseline recompute bwd: {tb*1e3:.2f} ms  {fb/tb/1e12:.1f} TFLOPS")
 

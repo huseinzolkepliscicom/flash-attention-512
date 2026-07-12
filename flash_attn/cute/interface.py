@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Optional, Tuple, Callable
 
 import torch
+import torch.nn.functional as F
 
 
 import cuda.bindings.driver as cuda
@@ -150,9 +151,19 @@ def _tile_size_fwd_sm90(head_dim, head_dim_v, is_causal, is_local, sparse_block_
     else:  # hdim 512 (e.g. Gemma 4 global layers)
         # tile_m must be 64: a [128, 512] bf16 Q tile alone is 128KB of smem, and
         # the O[tile_m, 512] fp32 accumulator dominates register pressure (split
-        # across 2 warpgroups by the SM90 kernel). tile_n=80 keeps Q+K+V (num_stages=1)
-        # at ~224KB, just under SM90's 227KB smem.
-        return FwdConfig(64, 80, True, True)
+        # across 2 warpgroups by the SM90 kernel).
+        # mma_pv_is_rs=False enables the cooperative QK N-split (each warpgroup
+        # computes half of S's columns instead of redundantly recomputing all of
+        # them; P is shared through sP smem) — ~1/3 fewer issued matmul flops than
+        # the replicated-QK RS variant. tile_n=64 because sP [64, tile_n] must fit
+        # alongside Q+K+V: 64+64+64+8 KB ~ 200KB < 227KB (num_stages=1).
+        # (RS override still works: mma_pv_is_rs=True selects the replicated-QK
+        # path, where tile_n=80 at ~224KB is optimal.)
+        if sparse_block_size_q is not None:
+            # Block-sparse consumer drives mma_pv_fn without the sP stage index the
+            # cooperative path needs; use the replicated-QK RS config there.
+            return FwdConfig(64, 80, True, True)
+        return FwdConfig(64, 64, False, True)
 
 @dataclass(frozen=True)
 class BwdConfig:
@@ -769,8 +780,10 @@ def _flash_attn_fwd(
                 pack_gqa=pack_gqa,
                 tile_m=tile_m,
                 tile_n=tile_n,
-                # head_dim=512 needs num_stages=1 to fit K+V+Q tiles in smem.
-                num_stages=1 if head_dim > 256 else 2,
+                # head_dim=512: K/V smem tiles are [tile_n, 512] (1 KB per row each), so
+                # 2 stages only fit alongside the 64KB Q tile when tile_n <= 40
+                # (64 + 4*tile_n KB <= 227KB smem).
+                num_stages=(2 if tile_n <= 40 else 1) if head_dim > 256 else 2,
                 num_threads=num_threads,
                 Q_in_regs=False,
                 intra_wg_overlap=intra_wg_overlap,
@@ -1082,43 +1095,69 @@ def _bwd_postprocess_convert(
 _bwd_postprocess_convert.compile_cache = get_jit_cache("bwd_post")
 
 
-def _bwd_large_headdim_block(qb, kf_b, vf_b, dob, delta_b, scale, mask):
+def _bwd_large_headdim_block(
+    qb, kf_b, vf_b, dob, delta_b, lse_b, scale, iq, jk, docq, dock, causal, wl, wr
+):
     """One query-block of the head_dim>256 recompute backward.
 
-    All five matmuls plus the softmax/dS elementwise chain for a single
-    [bm, kmax] score tile. Compiled with torch.compile so inductor fuses the
-    softmax + cast + dS pointwise ops into the matmul epilogues — the eager
-    version is memory-bound (~50% of its time is fp32 materialisation / casts).
+    All five matmuls plus the P/dS elementwise chain for a single [bm, kmax]
+    score tile. Compiled with torch.compile so inductor fuses the pointwise
+    chain into the matmul epilogues — the eager version is memory-bound (~50%
+    of its time is fp32 materialisation / casts).
+
+    P is reconstructed from the forward's LSE (p = exp(s*scale - lse)) instead
+    of a fresh row softmax: one reduction less, and every score element is
+    independent of its row, which keeps zero-padded tail rows/keys exactly
+    zero-gradient (see the padding in _flash_attn_bwd_large_headdim).
+
+    Masking is expressed through the index vectors iq (bm,1) / jk (1,kmax) and
+    doc ids docq (bm,1) / dock (1,kmax) plus the static causal/wl/wr config:
+    the (bm, kmax) mask is then computed in-register inside the fused kernel
+    from two tiny 1-D loads instead of reading a materialised bm*kmax bool
+    tensor from HBM every block.
 
     qb (b,h,bm,d), kf_b (b,h,kmax,d), vf_b (b,h,kmax,dv), dob (b,h,bm,dv),
-    delta_b (b,h,bm,1). Returns dq_b (bf16, written once per block) and dk_c/dv_c
-    (fp32, accumulated across blocks — the cast is fused into the matmul epilogue).
+    delta_b/lse_b (b,h,bm,1). Returns dq_b (input dtype, written once per block)
+    and dk_c/dv_c (bf16 gemm outputs, upcast during the caller's fp32 += — the
+    matmuls round to bf16 on store anyway, so an explicit .float() here only
+    burns bandwidth). Plain 4-D batched matmuls on purpose: broadcast/folded
+    GQA variants force per-block operand copies and measure ~40% slower.
     """
-    s = torch.matmul(qb, kf_b.transpose(-1, -2)).float() * scale   # (b,h,bm,kmax)
-    if mask is not None:
-        s = s.masked_fill(mask, float("-inf"))
-    p = torch.softmax(s, dim=-1)
+    s = torch.matmul(qb, kf_b.transpose(-1, -2))                    # (b,h,bm,kmax)
+    dp = torch.matmul(dob, vf_b.transpose(-1, -2))                  # (b,h,bm,kmax)
+    sf = s.float() * scale - lse_b
+    allowed = None
+    if causal or wr is not None:
+        wr_eff = wr if (wr is not None and not causal) else 0
+        allowed = jk <= iq + wr_eff
+    if wl is not None:
+        left_ok = jk >= iq - wl
+        allowed = left_ok if allowed is None else allowed & left_ok
+    if docq is not None:
+        doc_ok = docq == dock
+        allowed = doc_ok if allowed is None else allowed & doc_ok
+    if allowed is not None:
+        sf = torch.where(allowed, sf, float("-inf"))
+    p = torch.exp(sf)
     p_cast = p.to(qb.dtype)
-    dp = torch.matmul(dob, vf_b.transpose(-1, -2)).float()
-    ds = (p * (dp - delta_b) * scale).to(qb.dtype)
-    dv_c = torch.matmul(p_cast.transpose(-1, -2), dob).float()      # (b,h,kmax,dv)
-    dq_b = torch.matmul(ds, kf_b)                                   # (b,h,bm,d) bf16
-    dk_c = torch.matmul(ds.transpose(-1, -2), qb).float()          # (b,h,kmax,d)
+    ds = (p * (dp.float() - delta_b) * scale).to(qb.dtype)
+    dv_c = torch.matmul(p_cast.transpose(-1, -2), dob)              # (b,h,kmax,dv)
+    dq_b = torch.matmul(ds, kf_b)                                   # (b,h,bm,d)
+    dk_c = torch.matmul(ds.transpose(-1, -2), qb)                   # (b,h,kmax,d)
     return dq_b, dk_c, dv_c
 
 
-# OPT-IN acceleration. torch.compile fuses the memory-bound softmax/cast chain (it dominates
-# this path) for ~2-2.5x over eager. dynamic=True is *meant* to keep one graph across varying
-# seqlens, but it is OFF BY DEFAULT because varlen training feeds a different total-token count
-# every step: if dynamic-shape inference ever degrades to per-shape recompilation it blows past
-# torch._dynamo's cache_size_limit (8) and silently falls back to eager forever. Enable with
-# FLASH_ATTENTION_LARGE_HEADDIM_COMPILE=1 only when seqlens are stable (e.g. fixed-length / dense)
-# or after verifying recompiles stay bounded for your shape distribution (dev512/test_varlen_recompile.py).
+# ON BY DEFAULT (opt out with FLASH_ATTENTION_LARGE_HEADDIM_COMPILE=0). torch.compile fuses the
+# memory-bound P/dS/cast chain (it dominates this path) for ~2-2.5x over eager. Recompiles stay
+# bounded even for varlen training where every step has a different total-token count, because
+# _flash_attn_bwd_large_headdim pads the token count to a multiple of q_block: every block is
+# then (bm=q_block, kmax=multiple of q_block), so with dynamic=True the kmax dim generalises to
+# one symbolic graph after the second call (verified by dev512/test_varlen_recompile.py).
 _bwd_large_headdim_block_compiled = torch.compile(_bwd_large_headdim_block, dynamic=True)
 
 
 def _large_headdim_compile_enabled():
-    return os.environ.get("FLASH_ATTENTION_LARGE_HEADDIM_COMPILE", "0") == "1"
+    return os.environ.get("FLASH_ATTENTION_LARGE_HEADDIM_COMPILE", "1") == "1"
 
 
 def _flash_attn_bwd_large_headdim(
@@ -1127,6 +1166,7 @@ def _flash_attn_bwd_large_headdim(
     v: torch.Tensor,        # (b, sk, hkv, dv)
     out: torch.Tensor,      # (b, sq, hq, dv)
     dout: torch.Tensor,     # (b, sq, hq, dv)
+    lse: torch.Tensor,      # (b, hq, sq), or (hq, total_q) if varlen
     softmax_scale: float,
     causal: bool = False,
     window_size_left: Optional[int] = None,
@@ -1139,21 +1179,29 @@ def _flash_attn_bwd_large_headdim(
     cannot fit in shared memory (head_dim > 256, e.g. Gemma 4 global layers,
     head_dim=512).
 
-    Recomputes the softmax block-by-block over the query dimension (so the s_q x s_k
-    score matrix is never fully materialised) using cuBLAS matmuls. Correct but not at
-    fused-kernel speed; intended for the ~1/6 of Gemma 4 layers that are global. The
-    fused chunked SM90 kernel is the performance follow-up.
+    Reconstructs P block-by-block over the query dimension from the forward's LSE
+    (so the s_q x s_k score matrix is never fully materialised) using cuBLAS
+    matmuls, with the pointwise chain fused by torch.compile (see
+    _bwd_large_headdim_block). Correct but not at fused-kernel speed; intended for
+    the ~1/6 of Gemma 4 layers that are global.
 
-    Does not support softcap / learnable_sink / score_mod / mask_mod (none are used by
-    Gemma 4 attention); the caller routes those cases to the fused kernel.
+    The sequence is zero-padded to a multiple of q_block, which makes every block
+    the same (bm, kmax-multiple) shape — torch.compile then needs only one dynamic
+    graph no matter how the packed total-token count varies per training step.
+    Padding is exact (not approximate): P is elementwise exp(s*scale - lse) with no
+    row reduction, and every pad contribution multiplies a zero Q/K/V/dO row.
 
-    When cu_seqlens_q is given, q/k/v/out/dout are packed varlen (total_tokens, h, d) and
-    attention is per-document block-causal (no cross-document attention), matching Gemma 4
-    packed training. Assumes self-attention (cu_seqlens_q == cu_seqlens_k).
+    Does not support softcap / learnable_sink / score_mod / mask_mod (none are used
+    by Gemma 4 attention); the caller routes those cases to the fused kernel.
+
+    When cu_seqlens_q is given, q/k/v/out/dout are packed varlen (total_tokens, h, d)
+    and attention is per-document block-causal (no cross-document attention), matching
+    Gemma 4 packed training. Assumes self-attention (cu_seqlens_q == cu_seqlens_k).
     """
     is_varlen = cu_seqlens_q is not None
     if is_varlen:
         q, k, v, out, dout = (t.unsqueeze(0) for t in (q, k, v, out, dout))
+        lse = lse.unsqueeze(0)  # (1, hq, total_q)
     b, sq, hq, d = q.shape
     sk = k.shape[1]
     hkv = k.shape[2]
@@ -1162,21 +1210,45 @@ def _flash_attn_bwd_large_headdim(
     in_dtype = q.dtype
     dev = q.device
 
+    use_compile = _large_headdim_compile_enabled()
+    block_fn = _bwd_large_headdim_block_compiled if use_compile else _bwd_large_headdim_block
+    if q_block is None:
+        q_block = 2048 if use_compile else 1024
+
+    # Zero-pad the sequence to a multiple of q_block so every block has the same
+    # (bm, kmax) shape family (kmax multiples of q_block): keeps torch.compile's
+    # recompiles bounded under varlen training. Exact: pad rows/keys contribute
+    # exactly zero gradient (zero Q/K/V/dO and elementwise-LSE P reconstruction),
+    # and pad keys sit behind the causal / document mask for real queries.
+    pad = (-sq) % q_block
+    if pad:
+        q, out, dout = (F.pad(t, (0, 0, 0, 0, 0, pad)) for t in (q, out, dout))
+        k, v = (F.pad(t, (0, 0, 0, 0, 0, pad)) for t in (k, v))
+        lse = F.pad(lse, (0, pad))  # finite dummy (0.0) so exp(s*scale - lse) stays finite
+        sq += pad
+        sk += pad
+
     doc_q = doc_k = None
     if is_varlen:
         cuq = cu_seqlens_q.to(device=dev).long()
         cuk = cu_seqlens_k.to(device=dev).long()
-        doc_q = torch.repeat_interleave(torch.arange(cuq.numel() - 1, device=dev), cuq[1:] - cuq[:-1])
-        doc_k = torch.repeat_interleave(torch.arange(cuk.numel() - 1, device=dev), cuk[1:] - cuk[:-1])
+        ndoc = cuq.numel() - 1
+        doc_q = torch.repeat_interleave(torch.arange(ndoc, device=dev), cuq[1:] - cuq[:-1])
+        doc_k = torch.repeat_interleave(torch.arange(ndoc, device=dev), cuk[1:] - cuk[:-1])
+        if pad:  # pad tokens form their own document
+            doc_q = torch.cat([doc_q, torch.full((pad,), ndoc, device=dev, dtype=doc_q.dtype)])
+            doc_k = torch.cat([doc_k, torch.full((pad,), ndoc, device=dev, dtype=doc_k.dtype)])
 
     # Matmuls run in the input dtype on tensor cores (fp32 accumulation, matching
-    # the kernel's bf16-storage / fp32-accumulate MMAs); softmax and the cross-block
+    # the kernel's bf16-storage / fp32-accumulate MMAs); P/dS and the cross-block
     # gradient accumulation stay in fp32 for numerical stability.
-    # Move heads to the front: (b, h, s, d)
-    qb_all = q.transpose(1, 2)              # (b, hq, sq, d)
-    of = out.float().transpose(1, 2)        # (b, hq, sq, dv)
-    dob_all = dout.transpose(1, 2)          # (b, hq, sq, dv)
-    # Expand kv heads to query heads for the matmuls.
+    # Move heads to the front: (b, h, s, d). Contiguous once here — otherwise
+    # inductor clones the strided per-block slices inside every compiled call.
+    qb_all = q.transpose(1, 2).contiguous()      # (b, hq, sq, d)
+    dob_all = dout.transpose(1, 2).contiguous()  # (b, hq, sq, dv)
+    lse_all = lse                                # (b, hq, sq)
+    # Expand kv heads to query heads for the matmuls (materialised once here —
+    # cheaper than per-block broadcast copies inside the loop).
     kt = k.transpose(1, 2)                   # (b, hkv, sk, d)
     vt = v.transpose(1, 2)                   # (b, hkv, sk, dv)
     if g != 1:
@@ -1186,7 +1258,7 @@ def _flash_attn_bwd_large_headdim(
         kf_e, vf_e = kt, vt
 
     # delta_i = sum_j dO_ij * O_ij  (over dv)
-    delta = (dob_all.float() * of).sum(-1)  # (b, hq, sq)
+    delta = (dout.float() * out.float()).sum(-1).transpose(1, 2).contiguous()  # (b, hq, sq)
 
     # dQ is written once per query-block (no cross-block accumulation) so it can
     # stay in the input dtype; dK/dV accumulate across query-blocks so they stay fp32.
@@ -1194,47 +1266,39 @@ def _flash_attn_bwd_large_headdim(
     dk_e = torch.zeros((b, hq, sk, d), dtype=torch.float32, device=dev)
     dv_e = torch.zeros((b, hq, sk, dv), dtype=torch.float32, device=dev)
 
-    # Default = eager (no torch.compile) so varlen training, which feeds a different total-token
-    # count every step, never risks a recompile storm. Opt in with the env var for the ~2-2.5x
-    # fused speedup; the bigger q_block only pays off once the body is compiled (it amortises the
-    # cross-block fp32 dK/dV accumulation), so eager keeps the original memory-safe 1024.
-    use_compile = _large_headdim_compile_enabled()
-    block_fn = _bwd_large_headdim_block_compiled if use_compile else _bwd_large_headdim_block
-    if q_block is None:
-        q_block = 2048 if use_compile else 1024
     # bottom-right alignment offset (query i sees key i + offset)
     offset = sk - sq
     masked = causal or window_size_left is not None or window_size_right is not None or is_varlen
     pure_causal = causal and window_size_left is None and window_size_right is None
-    j_full = torch.arange(sk, device=dev).view(1, sk)
+    i_full = torch.arange(offset, sk, device=dev, dtype=torch.int32).view(-1, 1)  # (sq,1)
+    j_full = torch.arange(sk, device=dev, dtype=torch.int32).view(1, sk)
     for q0 in range(0, sq, q_block):
         q1 = min(q0 + q_block, sq)
         # For pure-causal, queries in [q0, q1) only attend to keys [0, q1 + offset),
         # so skip computing the strictly-upper-triangular key columns entirely.
         kmax = min(sk, q1 + offset) if pure_causal else sk
-        qb = qb_all[:, :, q0:q1]                  # (b, hq, bm, d)
-        dob = dob_all[:, :, q0:q1]                # (b, hq, bm, dv)
-        deltab = delta[:, :, q0:q1].unsqueeze(-1)  # (b, hq, bm, 1)
+        qb = qb_all[:, :, q0:q1]                           # (b, hq, bm, d)
+        dob = dob_all[:, :, q0:q1]                         # (b, hq, bm, dv)
+        deltab = delta[:, :, q0:q1].unsqueeze(-1)          # (b, hq, bm, 1)
+        lseb = lse_all[:, :, q0:q1].unsqueeze(-1)          # (b, hq, bm, 1)
         kf_b = kf_e[:, :, :kmax]
         vf_b = vf_e[:, :, :kmax]
-        mask = None
+        # Masking goes in as index vectors ((bm,1)/(1,kmax) int32) + the static
+        # causal/window config; the compiled block builds the (bm, kmax) mask
+        # in-register from them instead of reading a materialised bool tile.
+        iq = jk = docq = dock = None
         if masked:
-            i_idx = torch.arange(q0, q1, device=dev).view(-1, 1) + offset  # (bm,1)
-            j_idx = j_full[:, :kmax]
-            mask = torch.zeros((q1 - q0, kmax), dtype=torch.bool, device=dev)
-            if causal or window_size_right is not None:
-                wr = window_size_right if (window_size_right is not None and not causal) else 0
-                if causal and window_size_right is None:
-                    mask |= j_idx > i_idx
-                else:
-                    mask |= j_idx > i_idx + wr
-            if window_size_left is not None:
-                mask |= j_idx < i_idx - window_size_left
-            if is_varlen:  # drop cross-document keys (per-document block-causal)
-                mask |= doc_q[q0:q1].view(-1, 1) != doc_k[:kmax].view(1, -1)
-            mask = mask.view(1, 1, q1 - q0, kmax)
-        # Fused per-block: S=QK^T, softmax, dS, then dV+=P^T@dO, dQ=dS@K, dK+=dS^T@Q.
-        dq_b, dk_c, dv_c = block_fn(qb, kf_b, vf_b, dob, deltab, softmax_scale, mask)
+            iq = i_full[q0:q1]
+            jk = j_full[:, :kmax]
+        if is_varlen:  # drop cross-document keys (per-document block-causal)
+            docq = doc_q[q0:q1].view(-1, 1)
+            dock = doc_k[:kmax].view(1, -1)
+        # Fused per-block: S=QK^T, P=exp(S*scale-lse), dS, then dV+=P^T@dO,
+        # dQ=dS@K, dK+=dS^T@Q.
+        dq_b, dk_c, dv_c = block_fn(
+            qb, kf_b, vf_b, dob, deltab, lseb, softmax_scale,
+            iq, jk, docq, dock, causal, window_size_left, window_size_right,
+        )
         dq[:, :, q0:q1] = dq_b
         dv_e[:, :, :kmax] += dv_c
         dk_e[:, :, :kmax] += dk_c
@@ -1246,10 +1310,12 @@ def _flash_attn_bwd_large_headdim(
     else:
         dk, dvv = dk_e, dv_e
 
-    # Back to (b, s, h, d) and input dtype.
-    dq_o = dq.transpose(1, 2).contiguous().to(in_dtype)
-    dk_o = dk.transpose(1, 2).contiguous().to(in_dtype)
-    dv_o = dvv.transpose(1, 2).contiguous().to(in_dtype)
+    sq_o = sq - pad
+    sk_o = sk - pad
+    # Back to (b, s, h, d) and input dtype, dropping pad rows.
+    dq_o = dq[:, :, :sq_o].transpose(1, 2).contiguous()
+    dk_o = dk[:, :, :sk_o].transpose(1, 2).contiguous().to(in_dtype)
+    dv_o = dvv[:, :, :sk_o].transpose(1, 2).contiguous().to(in_dtype)
     if is_varlen:  # back to packed (total_tokens, h, d)
         dq_o, dk_o, dv_o = dq_o.squeeze(0), dk_o.squeeze(0), dv_o.squeeze(0)
     return dq_o, dk_o, dv_o
@@ -1960,6 +2026,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 v,
                 out,
                 dout,
+                lse,
                 ctx.softmax_scale,
                 causal=ctx.causal,
                 window_size_left=ctx.window_size[0],
@@ -2072,6 +2139,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 v,
                 out,
                 dout,
+                lse,
                 ctx.softmax_scale,
                 causal=ctx.causal,
                 window_size_left=ctx.window_size[0],

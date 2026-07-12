@@ -10,6 +10,7 @@ class NamedBarrierFwd(enum.IntEnum):
     WarpSchedulerWG3 = enum.auto()
     PFull = enum.auto()
     PEmpty = enum.auto()
+    SoftmaxStats = enum.auto()  # cross-warpgroup row max/sum exchange (S-columns split)
 
 
 class NamedBarrierFwdSm100(enum.IntEnum):

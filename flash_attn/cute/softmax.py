@@ -116,10 +116,87 @@ class Softmax(ParamsBase):
         return row_scale
 
     @cute.jit
-    def finalize(
-        self, final_scale: Float32 = 1.0, sink_val: Float32 | cute.Tensor | None = None
+    def compute_local_row_max(
+        self, acc_S: cute.Tensor, is_first: cutlass.Constexpr[bool] = False
     ) -> cute.Tensor:
-        """Finalize the online softmax by computing the scale and logsumexp."""
+        """Per-row max of acc_S reduced across this thread's fragment and its quad.
+
+        Used when the S columns are split across warpgroups: the returned maxes only
+        cover this warpgroup's columns and must be combined across warpgroups (e.g.
+        via smem) before being passed to online_softmax_given_max. Does not update
+        self.row_max. Seeds from the running row_max unless is_first.
+        """
+        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
+        row_max_local = cute.make_fragment_like(self.row_max, Float32)
+        for r in cutlass.range(cute.size(self.row_max), unroll_full=True):
+            acc_S_row = acc_S_mn[r, None].load()
+            row_max_cur = utils.fmax_reduce(
+                acc_S_row,
+                init_val=self.row_max[r] if cutlass.const_expr(not is_first) else None,
+                arch=self.arch,
+            )
+            row_max_local[r] = cute.arch.warp_reduction_max(row_max_cur, threads_in_group=4)
+        return row_max_local
+
+    @cute.jit
+    def online_softmax_given_max(
+        self,
+        acc_S: cute.Tensor,
+        row_max_new: cute.Tensor,
+        is_first: cutlass.Constexpr[bool] = False,
+        check_inf: cutlass.Constexpr[bool] = True,
+    ) -> cute.Tensor:
+        """online_softmax with externally reduced row maxes (see compute_local_row_max).
+
+        Updates self.row_max to row_max_new and accumulates this thread's partial
+        row_sum (over its own columns only — combine across warpgroups in finalize).
+        Returns the row_scale to rescale O; identical in every warpgroup since
+        row_max_new is the combined max.
+        """
+        acc_S_mn = layout_utils.reshape_acc_to_mn(acc_S)
+        row_scale = cute.make_fragment_like(self.row_max, Float32)
+        row_max = self.row_max
+        row_sum = self.row_sum
+        scale_log2 = self.scale_log2
+        arch = self.arch
+        for r in cutlass.range(cute.size(row_max), unroll_full=True):
+            acc_S_row = acc_S_mn[r, None].load()
+            row_max_cur = row_max_new[r]
+            row_max_prev = row_max[r]
+            row_max[r] = row_max_cur
+            if cutlass.const_expr(check_inf):
+                row_max_cur = 0.0 if row_max_cur == -Float32.inf else row_max_cur
+            row_max_cur_scaled = row_max_cur * scale_log2
+            acc_S_row_exp = cute.math.exp2(
+                acc_S_row * scale_log2 - row_max_cur_scaled, fastmath=True
+            )
+            if cutlass.const_expr(is_first):
+                row_scale[r] = 1.0
+                acc_S_row_sum = utils.fadd_reduce(acc_S_row_exp, init_val=None, arch=arch)
+            else:
+                row_scale[r] = cute.math.exp2(
+                    (row_max_prev - row_max_cur) * scale_log2, fastmath=True
+                )
+                acc_S_row_sum = utils.fadd_reduce(
+                    acc_S_row_exp, init_val=row_sum[r] * row_scale[r], arch=arch
+                )
+            row_sum[r] = acc_S_row_sum
+            acc_S_mn[r, None].store(acc_S_row_exp)
+        return row_scale
+
+    @cute.jit
+    def finalize(
+        self,
+        final_scale: Float32 = 1.0,
+        sink_val: Float32 | cute.Tensor | None = None,
+        row_sum_combine_fn=None,
+    ) -> cute.Tensor:
+        """Finalize the online softmax by computing the scale and logsumexp.
+
+        row_sum_combine_fn, if given, is called after the quad reduction to combine
+        the partial row_sums across warpgroups (S-columns split case); it must
+        update self.row_sum in place.
+        """
         if cutlass.const_expr(sink_val is not None and isinstance(sink_val, cute.Tensor)):
             assert cute.size(sink_val) == cute.size(self.row_sum)
         row_sum = self.row_sum
@@ -128,6 +205,8 @@ class Softmax(ParamsBase):
 
         # quad reduction for row_sum as we didn't do it during each iteration of online softmax
         row_sum.store(utils.warp_reduce(row_sum.load(), operator.add, width=4))
+        if cutlass.const_expr(row_sum_combine_fn is not None):
+            row_sum_combine_fn(row_sum)
         row_scale = cute.make_fragment_like(row_max, Float32)
 
         for r in cutlass.range(cute.size(row_sum), unroll_full=True):

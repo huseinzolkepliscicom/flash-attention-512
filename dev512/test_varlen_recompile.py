@@ -63,7 +63,8 @@ def main():
         q, k, v, cu, T, docs = make_batch(seed=1000 + step)  # DIFFERENT shape each step
         dout = torch.randn(T, H, D, device=dev, dtype=torch.bfloat16)
         torch.cuda.synchronize(); t0 = time.time()
-        out = flash_attn_varlen_func(q, k, v, cu, cu, max_seqlen_q=max(docs), max_seqlen_k=max(docs),
+        out = flash_attn_varlen_func(q, k, v, cu_seqlens_q=cu, cu_seqlens_k=cu,
+                                     max_seqlen_q=max(docs), max_seqlen_k=max(docs),
                                      causal=True, softmax_scale=scale)
         out = out[0] if isinstance(out, (tuple, list)) else out
         dq, dk, dv = torch.autograd.grad(out, (q, k, v), dout)

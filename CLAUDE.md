@@ -138,37 +138,55 @@ huge, and a `[128, 512]` bf16 tile alone is 128KB of the 227KB smem budget.
 
 **Forward — fused, fast** (`flash_fwd_sm90.py`, `interface.py`):
 - `_validate_head_dims`: SM90 allows `8..256` **or exactly 512** (288/384/etc. still rejected).
-- `_tile_size_fwd_sm90`: hdim-512 → `FwdConfig(tile_m=64, tile_n=80)`, `num_stages=1` (smem-bound).
+- `_tile_size_fwd_sm90`: hdim-512 → `FwdConfig(tile_m=64, tile_n=64, mma_pv_is_rs=False)`,
+  `num_stages=1` (2 stages only fit when `tile_n<=40` and measure slower).
 - `_get_tiled_mma`: when `tile_hdimv > 256`, `pv_n_split=2` → PV MMA `atom_layout=(tile_m//64, 2, 1)`,
-  atom N=256. Technique = **redundant-QK 2-warpgroup N-split**: `num_mma_threads=max(qk,pv)`, the
-  QK gemm is replicated across both warpgroups (`tidx % qk_size`) so each redundantly computes the
-  full `QK^T`/softmax and owns one 256-wide half of O → O accumulator drops 256→128 regs/thread.
-- Result on H100: ~374 TFLOPS at d=512 (vs ~52 spilling before the N-split); ~658 TFLOPS at d=256 (unchanged).
+  atom N=256 (halves the O fp32 accumulator to 128 regs/thread). On top of that, the default is the
+  **cooperative QK N-split** (`qk_coop`, enabled when `mma_pv_is_rs=False`): the QK MMA is also
+  N-split `atom_layout=(1, 2, 1)` so each warpgroup computes only its half of S's columns
+  (no redundant QK^T — saves 1/3 of issued matmul flops). Per-row softmax maxes are combined
+  across warpgroups through a 512B `sStats` smem buffer (`combine_row_stats_max` +
+  `NamedBarrierFwd.SoftmaxStats`); row_sums stay per-warpgroup-partial until one combine in
+  `softmax.finalize`. P goes to the other warpgroup through the existing noRS `sP` path,
+  **double-buffered** (stage = pipeline count % 2, `NamedBarrierFwd.PFull` after each store) so no
+  drain barrier is needed before overwriting. `mma_pv_is_rs=True` still selects the old
+  **redundant-QK replicated** variant (tile_n=80; also used for block-sparse, which drives
+  `mma_pv_fn` without the sP stage index).
+- Result on H100 (b2 hq8 hkv4 causal, bench.py): **~423/446/456 TFLOPS at s=4k/8k/16k** — was
+  ~371/378/382 with the replicated-QK path (+17-23%), ~52 spilling before any N-split.
+  d=256 unchanged at ~658. No regression on d=64/96/128/256 (d=96 shares the noRS path).
 
-**Backward — recompute path, torch.compile-fused** (`interface.py`):
+**Backward — recompute path, torch.compile-fused BY DEFAULT** (`interface.py`):
 - The fused SM90 bwd cannot fit head_dim=512 in smem (four `[64,512]` tiles = 256KB **alone**
   exceed 227KB, before the `[64,512]` fp32 `sdQaccum`), so a true fused bwd would need head-dim
   chunking (a large rewrite of `flash_bwd_sm90.py`'s 5-gemm core — see follow-up note below).
 - Both `FlashAttnFunc.backward` **and `FlashAttnVarlenFunc.backward`** route `head_dim > 256` to
-  `_flash_attn_bwd_large_headdim`: an exact recompute backward, blocked over the query dim
-  (`q_block=2048`, never materialises the full `s_q×s_k` scores), with causal block-skipping.
-  Varlen (packed) uses a per-document block-causal mask from cu_seqlens — Gemma 4's packed
-  training is covered. No softcap/sink/score_mod/mask_mod (Gemma 4 needs none).
-- **This path is memory-bound, not compute-bound**: eager PyTorch spends ~75% of its time on fp32
-  materialisation + dtype casts of the `[bm, kmax]` score tiles and only ~17% in the 5 matmuls.
-  The per-block body (`_bwd_large_headdim_block`: `S=QK^T`, softmax, dS, then `dV+=Pᵀ@dO`,
-  `dQ=dS@K`, `dK+=dSᵀ@Q`) can be run through **`torch.compile`** so inductor fuses the softmax/cast/dS
-  pointwise chain into the matmul epilogues — combined with **dQ in bf16** (written once per block,
-  no fp32 accumulator) and `q_block=2048`, this is **~2.0–2.5× over eager with *lower* peak memory**
-  (s=4k→16k+: ~136→243 TFLOPS; at s≥16k it matches the d=256 fused bwd ~241). Bit-identical math to
-  eager (verified grad-for-grad); all 36 `dev512` tests pass.
-- **torch.compile is OPT-IN, OFF by default** — set `FLASH_ATTENTION_LARGE_HEADDIM_COMPILE=1`.
-  Why off by default: varlen *training* feeds a different total-token count every step, and if
-  `torch.compile`'s `dynamic=True` shape inference ever degrades to per-shape recompilation it blows
-  past `torch._dynamo`'s `cache_size_limit` (8) and silently falls back to eager forever. Safe to
-  enable for stable/fixed seqlens, or after checking recompiles stay bounded for your shape mix
-  (`dev512/test_varlen_recompile.py`). The default eager path is the original ~67–95 TFLOPS bwd
-  (plus the free dQ-in-bf16 memory trim) and carries no recompilation risk.
+  `_flash_attn_bwd_large_headdim`: an exact backward blocked over the query dim (`q_block=2048`,
+  never materialises the full `s_q×s_k` scores), with causal block-skipping. Varlen (packed) uses
+  per-document block-causal masking from cu_seqlens — Gemma 4's packed training is covered.
+  No softcap/sink/score_mod/mask_mod (Gemma 4 needs none).
+- Key implementation points (each measured on H100):
+  - **P is reconstructed from the forward's LSE** (`p = exp(s*scale - lse)`, saved by autograd)
+    instead of recomputing a row softmax — one reduction less, ~7% faster, and (since each score
+    element becomes independent of its row) it makes zero-padding exactly zero-gradient.
+  - **Sequences are zero-padded to a multiple of q_block**, so every compiled block is
+    `(bm=q_block, kmax=k·q_block)`: torch.compile (`dynamic=True`) needs only a handful of graphs
+    no matter how the packed total-token count varies per step. `dev512/test_varlen_recompile.py`
+    (30 random-shaped varlen batches): 4 unique graphs, all from step 0, grads correct.
+  - **Masks are never materialised**: the compiled block builds the causal/window/document mask
+    in-register from `(bm,1)`/`(1,kmax)` int32 index/doc-id vectors (`torch.where`) instead of
+    loading a `bm×kmax` bool tile from HBM (+15-18%).
+  - **Matmul outputs stay bf16** (`s`, `dp`, `dk_c`, `dv_c`): torch bf16 matmuls round to bf16 on
+    store anyway, so `.float()` on them only burned bandwidth; upcasts happen in-register in the
+    fused kernels / during the fp32 `+=`. Bit-identical grads, ~5%.
+  - dQ written once per block in bf16; dK/dV accumulate cross-block in fp32.
+  - 4-D `(b, hq, ...)` batched matmuls with K/V expanded once via `repeat_interleave` — GQA-folded
+    /broadcast 5-D variants force per-block operand copies and measure ~40% slower.
+- **Default-path perf (b2/hq8/causal, bench.py)**: s=4096 **153**, s=8192 **213**, s=16384
+  **257 TFLOPS** — vs 67/83/95 for the old default eager path (~2.3-2.7×) and 136/194/243 for the
+  old opt-in compile. At s≥16k it now beats the d=256 fused bwd (~241).
+- `FLASH_ATTENTION_LARGE_HEADDIM_COMPILE=0` opts OUT to eager (same numerics, no dynamo) if a
+  torch.compile issue ever needs ruling out.
 - **Validated end-to-end on the real `google/gemma-4-31B-it`**: FA-512 (all attention layers
   routed through this repo's varlen kernel) vs the default attention give matching logits —
   argmax + top-5 identical, cosine 0.99914 (bf16 noise). See `dev512/compare_logits_fa4.py`.
@@ -177,44 +195,42 @@ huge, and a `[128, 512]` bf16 tile alone is 128KB of the 227KB smem budget.
 **Memory & speed vs the SDPA-512 fallback.** Gemma 4's `head_dim=512` full-attention
 layers currently fall back to query-tiled SDPA + activation checkpointing
 (`GPUPlatform/autotrain/gemma4/attention.py::_packed_sdpa_full`, since FA3 caps at 256).
-FA-512 (fused fwd + recompute bwd, **`FLASH_ATTENTION_LARGE_HEADDIM_COMPILE=1`**) vs that fallback —
+FA-512 (coop fwd + compiled recompute bwd — **all default settings**) vs that fallback —
 combined forward+backward, B=1, H=8/Hkv=4, D=512, bf16, causal, single H100 80GB (outputs/grads
-match within bf16 tol). Without the compile opt-in the bwd is ~2–2.5× slower (default, training-safe):
+match within bf16 tol):
 
 | seqlen | FA-512 mem / fwd+bwd | SDPA-tiled mem / fwd+bwd | naive SDPA |
 |-------:|---------------------:|-------------------------:|-----------:|
-|   4096 |   1.0 GB /     3 ms  |    1.6 GB /    28 ms     | 2.8 GB / 20 ms |
-|   8192 |   2.1 GB /     8 ms  |    3.2 GB /   109 ms     | 9.7 GB / 79 ms |
-|  16384 |   4.2 GB /    28 ms  |    6.4 GB /   419 ms     | 36.6 GB / 314 ms |
-|  32768 |   8.3 GB /   103 ms  |   13.2 GB /  1692 ms     | OOM |
-|  65536 |  16.5 GB /   400 ms  |   28.4 GB /  6747 ms     | OOM |
-| 131072 |  33.1 GB /  1560 ms  |   65.3 GB / 26881 ms     | OOM |
+|   4096 |   1.0 GB /   2.7 ms  |    1.6 GB /    28 ms     | 2.8 GB / 20 ms |
+|   8192 |   2.0 GB /   7.9 ms  |    3.2 GB /   108 ms     | 9.7 GB / 79 ms |
+|  16384 |   3.9 GB /    26 ms  |    6.4 GB /   422 ms     | 36.6 GB / 317 ms |
+|  32768 |   7.7 GB /    97 ms  |   13.2 GB /  1690 ms     | OOM |
+|  65536 |  14.6 GB /   371 ms  |   28.4 GB /  6728 ms     | OOM |
+| 131072 |  30.7 GB /  1457 ms  |   65.3 GB / 26957 ms     | OOM |
 
-→ **~10–17× faster fwd+bwd** (~22× forward-only), **~35–50% less memory** than the tiled
+→ **~10–18× faster fwd+bwd** (~25–28× forward-only), **~38–53% less memory** than the tiled
 SDPA fallback, and it avoids the naive-SDPA O(H·S²) OOM entirely — 128k context fits on one
-80GB H100 (~33 GB), leaving room for ~256k. (Was ~5–7× / ~25–40% before the torch.compile
-backward; the recompute bwd is no longer the dominant cost — see the backward note above.)
+80GB H100 (~31 GB), leaving room for ~256k. (These are default-path numbers; the old table
+needed the compile opt-in and was still ~7% slower and ~8% bigger.)
 
 **Packed varlen** — this is what Gemma 4 training actually does: documents packed to `total`
 tokens with per-document block-causal attention (cu_seqlens). FA-512 via
 `flash_attn_varlen_func` vs the SDPA-512 fallback (`_packed_sdpa_full`, same cu_seqlens),
 fwd+bwd, doc_len=2048, H=8/Hkv=4, D=512, bf16, H100 80GB (outputs match within bf16 tol).
-Note: FA-512 numbers below are with `FLASH_ATTENTION_LARGE_HEADDIM_COMPILE=1`; since training
-shapes vary per step, only enable it after `dev512/test_varlen_recompile.py` confirms recompiles
-stay bounded (else the default eager bwd is ~2–2.5× slower but recompile-free):
+All numbers are **default settings** (the compiled bwd is on by default now; recompiles stay
+bounded under varying training shapes — `dev512/test_varlen_recompile.py`):
 
 | total tokens | FA-512 mem / fwd+bwd | SDPA-tiled mem / fwd+bwd | speedup |
 |-------------:|---------------------:|-------------------------:|--------:|
-|         8192 |   2.0 GB /     8 ms  |    3.0 GB /   110 ms     |  ~14×   |
-|        16384 |   4.0 GB /    24 ms  |    6.1 GB /   419 ms     |  ~18×   |
-|        32768 |   8.0 GB /    82 ms  |   12.7 GB /  1693 ms     |  ~21×   |
-|        65536 |  16.0 GB /   305 ms  |   27.4 GB /  6752 ms     |  ~22×   |
+|         8192 |   1.8 GB /   7.2 ms  |    3.0 GB /   109 ms     |  ~15×   |
+|        16384 |   3.7 GB /  22.3 ms  |    6.1 GB /   422 ms     |  ~19×   |
+|        32768 |   7.4 GB /    77 ms  |   12.7 GB /  1696 ms     |  ~22×   |
+|        65536 |  14.8 GB /   284 ms  |   27.4 GB /  6772 ms     |  ~24×   |
 
-~14–22× fwd+bwd speedup and ~35–42% lower memory (was ~6–8× / ~25% with the eager bwd) — the
-packing (block-diagonal mask) doesn't change the win. Reproduce (compile opt-in for these numbers):
-`cd dev512 && FLASH_ATTENTION_LARGE_HEADDIM_COMPILE=1 python compare_attn.py` (dense) and
-`… python compare_attn_varlen.py` (packed) — both copy `gemma4_dynamic_attention.py` from the
-autotrain repo.
+~15–24× fwd+bwd speedup and ~39–46% lower memory — the packing (block-diagonal mask) doesn't
+change the win. Reproduce: `cd dev512 && python compare_attn.py` (dense) and
+`python compare_attn_varlen.py` (packed) — both copy `gemma4_dynamic_attention.py` from the
+autotrain repo. `dev512/sweep_fwd.py` sweeps fwd kernel configs (coop vs replicated etc.).
 
 **Testing / dev** (cannot run on local Ampere — needs SM90). All in `dev512/`:
 - `check.py` / `check_varlen.py` — dense / packed-varlen fwd+bwd correctness vs torch ref.
